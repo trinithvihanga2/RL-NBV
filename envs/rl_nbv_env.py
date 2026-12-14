@@ -158,9 +158,6 @@ class PointCloudNextBestViewEnv(gym.Env):
                 "sun_direction": spaces.Box(
                     low=-1.0, high=1.0, shape=(3,), dtype=np.float32
                 ),
-                "coverage": spaces.Box(
-                    low=-1.0, high=1.0, shape=(1,), dtype=np.float32
-                ),
                 "fuel_remaining": spaces.Box(
                     low=-1.0, high=1.0, shape=(1,), dtype=np.float32
                 ),
@@ -835,7 +832,6 @@ class PointCloudNextBestViewEnv(gym.Env):
             "current_point_cloud": cur_pc.astype(np.float32),
             "camera_position": self.current_position.astype(np.float32),
             "sun_direction": sun_dir,
-            "coverage": np.array([self.current_coverage * 2.0 - 1.0], dtype=np.float32),
             "fuel_remaining": np.array(
                 [(max(0.0, self.fuel_budget - self.cumulative_dv) / self.fuel_budget) * 2.0 - 1.0],
                 dtype=np.float32,
