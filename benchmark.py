@@ -1,4 +1,5 @@
 import argparse
+import base64
 import inspect
 import itertools
 import json
@@ -14,6 +15,11 @@ import pandas as pd
 import torch
 import yaml
 from stable_baselines3 import PPO
+
+try:
+    from sb3_contrib import RecurrentPPO
+except ImportError:
+    RecurrentPPO = None
 
 # Custom imports required for SB3 model checkpoint deserialization
 import models.pointnet2_cls_ssg  # noqa: F401
@@ -82,6 +88,145 @@ def setup_logger(log_file: str = "./artefacts/benchmark/benchmark.log") -> loggi
     return logger
 
 
+def _decode_sb3_field_text(value: Any) -> str:
+    """Return searchable text for an SB3 archive `data` JSON entry, decoding base64 `:serialized:` blobs."""
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        if ":serialized:" in value and isinstance(value[":serialized:"], str):
+            try:
+                raw_bytes = base64.b64decode(value[":serialized:"])
+                return raw_bytes.decode("latin-1", errors="ignore")
+            except Exception:
+                return str(value)
+        return json.dumps(value)
+    return str(value)
+
+
+def _is_recurrent_checkpoint(model_path: str) -> bool:
+    """Detect whether an SB3 zip archive was saved by sb3_contrib.RecurrentPPO (PPO-LSTM)."""
+    actual_path = model_path if os.path.isfile(model_path) else f"{model_path}.zip"
+    if not (os.path.isfile(actual_path) and zipfile.is_zipfile(actual_path)):
+        return False
+
+    try:
+        with zipfile.ZipFile(actual_path, "r") as archive:
+            if "data" not in archive.namelist():
+                return False
+
+            data_text = archive.read("data").decode("utf-8", errors="ignore")
+            if any(
+                marker in data_text
+                for marker in (
+                    "RecurrentPPO",
+                    "MultiInputLstmPolicy",
+                    "RecurrentMultiInputActorCriticPolicy",
+                    "RecurrentActorCriticPolicy",
+                    "MlpLstmPolicy",
+                    "CnnLstmPolicy",
+                    "sb3_contrib.common.recurrent",
+                )
+            ):
+                return True
+
+            data = json.loads(data_text)
+            if not isinstance(data, dict):
+                return False
+
+            if any("lstm" in str(key).lower() for key in data.keys()):
+                return True
+
+            policy_cls_text = _decode_sb3_field_text(data.get("policy_class")).lower()
+            if any(
+                token in policy_cls_text
+                for token in (
+                    "sb3_contrib.common.recurrent",
+                    "recurrentmultiinputactorcriticpolicy",
+                    "recurrentactorcriticpolicy",
+                    "lstmpolicy",
+                    "lstm",
+                )
+            ):
+                return True
+
+            buffer_cls_text = _decode_sb3_field_text(
+                data.get("rollout_buffer_class")
+            ).lower()
+            if any(
+                token in buffer_cls_text
+                for token in (
+                    "sb3_contrib.common.recurrent",
+                    "recurrentdictrolloutbuffer",
+                    "recurrentrolloutbuffer",
+                )
+            ):
+                return True
+
+            policy_kwargs_text = _decode_sb3_field_text(
+                data.get("policy_kwargs")
+            ).lower()
+            if any(
+                token in policy_kwargs_text
+                for token in (
+                    "lstm_hidden_size",
+                    "n_lstm_layers",
+                    "shared_lstm",
+                    "enable_critic_lstm",
+                )
+            ):
+                return True
+    except Exception:
+        return False
+
+    return False
+
+
+def is_recurrent_policy(policy: Any) -> bool:
+    """Return True if a loaded model or policy object uses a recurrent LSTM actor."""
+    if policy is None:
+        return False
+    if RecurrentPPO is not None and isinstance(policy, RecurrentPPO):
+        return True
+    inner_policy = getattr(policy, "policy", None)
+    if inner_policy is not None and hasattr(inner_policy, "lstm_actor"):
+        return True
+    return hasattr(policy, "lstm_actor")
+
+
+def load_rl_model(
+    model_path: str,
+    custom_objects: dict[str, Any] | None = None,
+    device: str = "auto",
+    logger: logging.Logger | None = None,
+) -> Any:
+    """Auto-detect RecurrentPPO (PPO-LSTM) vs standard feedforward PPO checkpoints and load cleanly."""
+    if _is_recurrent_checkpoint(model_path):
+        if RecurrentPPO is None:
+            raise ImportError(
+                f"Checkpoint '{model_path}' is a RecurrentPPO (PPO-LSTM) archive, "
+                "but sb3-contrib is not installed."
+            )
+        if logger is not None:
+            logger.info(
+                f"Detected RecurrentPPO (PPO-LSTM) checkpoint; loading with RecurrentPPO.load: {model_path}"
+            )
+        return RecurrentPPO.load(
+            model_path,
+            custom_objects=custom_objects,
+            device=device,
+        )
+
+    if logger is not None:
+        logger.info(
+            f"Detected feedforward PPO checkpoint; loading with PPO.load: {model_path}"
+        )
+    return PPO.load(
+        model_path,
+        custom_objects=custom_objects,
+        device=device,
+    )
+
+
 def inspect_and_log_model(
     model_path: str, ppo_model: Any, logger: logging.Logger
 ) -> None:
@@ -99,12 +244,20 @@ def inspect_and_log_model(
         else "Unknown"
     )
     stem = os.path.splitext(os.path.basename(model_path))[0]
+    algo_cls_name = type(ppo_model).__name__
+    policy_net = getattr(ppo_model, "policy", None)
+    policy_cls_name = type(policy_net).__name__ if policy_net is not None else "Unknown"
+    recurrent_flag = is_recurrent_policy(ppo_model)
 
     logger.info("=" * 80)
     logger.info(f"MODEL CHECKPOINT DIAGNOSTICS: {stem}")
     logger.info(f"  Path: {abs_path}")
     logger.info(f"  Size: {file_size_mb:.2f} MB")
     logger.info(f"  Last Modified: {mtime}")
+    logger.info(
+        f"  Algorithm / Policy: {algo_cls_name} / {policy_cls_name} "
+        f"({'Recurrent PPO-LSTM' if recurrent_flag else 'Feedforward PPO'})"
+    )
 
     # Inspect internal SB3 archive metadata if available
     if os.path.isfile(abs_path) and zipfile.is_zipfile(abs_path):
@@ -163,6 +316,52 @@ def inspect_and_log_model(
         logger.info(
             f"  Total Parameters: {total_params:,} (Trainable: {trainable_params:,})"
         )
+
+        if recurrent_flag and policy_net is not None:
+            lstm_actor = getattr(policy_net, "lstm_actor", None)
+            lstm_critic = getattr(policy_net, "lstm_critic", None)
+            hidden_shape = getattr(policy_net, "lstm_hidden_state_shape", None)
+            lstm_hidden_size = getattr(
+                lstm_actor,
+                "hidden_size",
+                getattr(
+                    policy_net,
+                    "lstm_output_dim",
+                    getattr(policy_net, "lstm_hidden_size", None),
+                ),
+            )
+            n_lstm_layers = getattr(
+                lstm_actor,
+                "num_layers",
+                (
+                    int(hidden_shape[0])
+                    if isinstance(hidden_shape, tuple) and len(hidden_shape) >= 1
+                    else getattr(policy_net, "n_lstm_layers", None)
+                ),
+            )
+            shared_lstm = getattr(policy_net, "shared_lstm", None)
+            enable_critic_lstm = getattr(
+                policy_net, "enable_critic_lstm", lstm_critic is not None
+            )
+            logger.info(
+                f"  LSTM Config: lstm_hidden_size={lstm_hidden_size}, "
+                f"n_lstm_layers={n_lstm_layers}, shared_lstm={shared_lstm}, "
+                f"enable_critic_lstm={enable_critic_lstm}"
+            )
+            if lstm_actor is not None:
+                actor_lstm_params = sum(p.numel() for p in lstm_actor.parameters())
+                logger.info(
+                    f"  lstm_actor: input_size={lstm_actor.input_size}, "
+                    f"hidden_size={lstm_actor.hidden_size}, num_layers={lstm_actor.num_layers}, "
+                    f"params={actor_lstm_params:,}"
+                )
+            if lstm_critic is not None:
+                critic_lstm_params = sum(p.numel() for p in lstm_critic.parameters())
+                logger.info(
+                    f"  lstm_critic: input_size={lstm_critic.input_size}, "
+                    f"hidden_size={lstm_critic.hidden_size}, num_layers={lstm_critic.num_layers}, "
+                    f"params={critic_lstm_params:,}"
+                )
 
         if hasattr(policy_net, "action_net"):
             action_w = policy_net.action_net.weight.data
@@ -640,6 +839,7 @@ def run_evaluation(
     )
     config_num_orbits = float(config_params.get("num_orbits", 2.0))
     config_koz_radius = float(config_params.get("koz_radius", 0.95))
+    recurrent_policy = is_recurrent_policy(policy)
 
     for loop_id in range(num_loops):
         # The reader advances to the next model during reset, so set to model_num - 1
@@ -655,6 +855,10 @@ def run_evaluation(
 
             if policy is not None and hasattr(policy, "reset"):
                 policy.reset()
+
+            # Reset recurrent hidden/cell state cleanly at the start of every episode
+            lstm_states = None
+            episode_starts = np.ones((1,), dtype=bool)
 
             records.append(
                 initial_record(
@@ -708,8 +912,18 @@ def run_evaluation(
                     else:
                         if policy is None:
                             raise ValueError(f"Policy object required for {policy_name}.")
-                        action, _ = policy.predict(obs, deterministic=True)
+                        if recurrent_policy:
+                            action, lstm_states = policy.predict(
+                                obs,
+                                state=lstm_states,
+                                episode_start=episode_starts,
+                                deterministic=True,
+                            )
+                        else:
+                            action, _ = policy.predict(obs, deterministic=True)
                     t_predict_end = time.perf_counter()
+                    if recurrent_policy:
+                        episode_starts = np.zeros((1,), dtype=bool)
                     policy_predict_ms = (t_predict_end - t_predict_start) * 1000.0
 
                     action = normalise_action(action)
@@ -1382,6 +1596,7 @@ def main() -> None:
         )
 
     all_records = []
+    inspected_models: set[str] = set()
 
     for cfg_idx, cfg_params in enumerate(matrix_configs, 1):
         f_budget_ms = float(cfg_params["fuel_budget"])
@@ -1442,21 +1657,23 @@ def main() -> None:
                         policy_tag = "PPO" if len(valid_model_paths) == 1 else f"PPO_{ckpt_stem}"
 
                         logger.info(
-                            f"Loading PPO checkpoint [{m_idx}/{len(valid_model_paths)}]: {m_path}..."
+                            f"Loading RL checkpoint [{m_idx}/{len(valid_model_paths)}]: {m_path}..."
                         )
                         custom_objects = {
                             "action_space": env.action_space,
                             "observation_space": env.observation_space,
                         }
-                        ppo_model = PPO.load(
+                        ppo_model = load_rl_model(
                             m_path,
                             custom_objects=custom_objects,
                             device="auto",
+                            logger=logger,
                         )
 
                         # Inspect model diagnostics on first load
-                        if cfg_idx == 1 and split_name == list(splits.keys())[0] and data_path == data_paths[0]:
+                        if m_path not in inspected_models:
                             inspect_and_log_model(m_path, ppo_model, logger)
+                            inspected_models.add(m_path)
 
                         logger.info(
                             f"Running {policy_tag} ({ckpt_stem}) on {split_name} ({model_num} models)..."

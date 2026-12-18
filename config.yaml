@@ -66,6 +66,11 @@ training:
 
   # PPO Hyperparameters
   ppo:
+    use_lstm: true
+    lstm_hidden_size: 256
+    n_lstm_layers: 1
+    shared_lstm: false
+    enable_critic_lstm: true
     learning_rate: 0.0003
     n_steps: 2048
     batch_size: 128

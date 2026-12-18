@@ -7,6 +7,7 @@ import stable_baselines3
 import stable_baselines3.common.vec_env
 from stable_baselines3.common.callbacks import BaseCallback, CallbackList
 from stable_baselines3.common.logger import configure
+from sb3_contrib import RecurrentPPO
 import time
 import os
 import sys
@@ -121,6 +122,11 @@ def config_to_args(config):
         "is_profile": train.get("is_profile", 0),
         "resume": train.get("resume", 0),
         # PPO config
+        "ppo_use_lstm": bool(ppo.get("use_lstm", False)),
+        "ppo_lstm_hidden_size": int(ppo.get("lstm_hidden_size", 256)),
+        "ppo_n_lstm_layers": int(ppo.get("n_lstm_layers", 1)),
+        "ppo_shared_lstm": bool(ppo.get("shared_lstm", False)),
+        "ppo_enable_critic_lstm": bool(ppo.get("enable_critic_lstm", True)),
         "ppo_learning_rate": ppo.get("learning_rate", 3e-4),
         "ppo_n_steps": ppo.get("n_steps", 2048),
         "ppo_batch_size": ppo.get("batch_size", 256),
@@ -176,8 +182,9 @@ def setup_gpu(device_str, logger):
 
 def clear_gpu_memory(logger):
     gc.collect()
-    torch.cuda.empty_cache()
-    torch.cuda.synchronize()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize()
     logger.debug("GPU memory cleared")
 
 
@@ -204,17 +211,27 @@ def caculate_average_coverage(env, model, step_size, output_file, logger):
     reached_view_counts = []
     logger.info("Calculating average coverage over {} models...".format(model_size))
 
+    n_envs = getattr(env, "num_envs", 1)
     for model_id in range(model_size):
         obs, _ = env.reset()
         coverages = np.zeros(step_size)
         coverages[0] = env.current_coverage
         average_coverage[0] += coverages[0]
+        lstm_states = None
+        episode_starts = np.ones((n_envs,), dtype=bool)
         for step_id in range(step_size - 1):
-            action, _states = model.predict(obs, deterministic=True)
+            action, lstm_states = model.predict(
+                obs,
+                state=lstm_states,
+                episode_start=episode_starts,
+                deterministic=True,
+            )
             obs, rewards, terminated, truncated, info = env.step(action)
             coverages[step_id + 1] = info["current_coverage"]
             average_coverage[step_id + 1] += coverages[step_id + 1]
-            if terminated or truncated:
+            is_done = bool(terminated) or bool(truncated)
+            episode_starts = np.full((n_envs,), is_done, dtype=bool)
+            if is_done:
                 for rem_step in range(step_id + 2, step_size):
                     coverages[rem_step] = info["current_coverage"]
                     average_coverage[rem_step] += info["current_coverage"]
@@ -289,16 +306,59 @@ def save_checkpoint(model, checkpoint_path, logger, timestep=None):
     )
 
 
-def load_checkpoint(checkpoint_path, train_env, policy_kwargs, logger):
-    if not os.path.exists(checkpoint_path + ".zip"):
+def get_ppo_class(use_lstm: bool):
+    return RecurrentPPO if use_lstm else stable_baselines3.PPO
+
+
+def build_policy_kwargs(args):
+    policy_kwargs = dict(
+        features_extractor_class=models.pointnet2_cls_ssg.PointNetFeatureExtractionContinuous,
+        features_extractor_kwargs=dict(features_dim=128),
+        net_arch=dict(pi=[256, 128], vf=[256, 128]),
+        optimizer_class=optim.adamw.AdamW,
+        optimizer_kwargs=dict(weight_decay=1e-4),
+        log_std_init=-0.5,
+        share_features_extractor=True,
+    )
+    if getattr(args, "ppo_use_lstm", False):
+        if args.ppo_shared_lstm and args.ppo_enable_critic_lstm:
+            raise ValueError(
+                "Invalid LSTM config: shared_lstm and enable_critic_lstm cannot both be True."
+            )
+        policy_kwargs.update(
+            lstm_hidden_size=args.ppo_lstm_hidden_size,
+            n_lstm_layers=args.ppo_n_lstm_layers,
+            shared_lstm=args.ppo_shared_lstm,
+            enable_critic_lstm=args.ppo_enable_critic_lstm,
+        )
+    return policy_kwargs
+
+
+def load_checkpoint(
+    checkpoint_path, train_env, policy_kwargs, logger, use_lstm=False, device=None
+):
+    zip_path = (
+        checkpoint_path
+        if checkpoint_path.endswith(".zip")
+        else checkpoint_path + ".zip"
+    )
+    if not os.path.exists(zip_path):
         logger.warning("No checkpoint found at: {}".format(checkpoint_path))
         return None
-    model = stable_baselines3.PPO.load(
+    ppo_cls = get_ppo_class(use_lstm)
+    load_device = (
+        device
+        if device is not None
+        else (train_env.device if hasattr(train_env, "device") else "auto")
+    )
+    model = ppo_cls.load(
         path=checkpoint_path,
         env=train_env,
-        device=train_env.device if hasattr(train_env, 'device') else 'auto'
+        device=load_device,
     )
-    logger.info("✅ Resumed from checkpoint: {}".format(checkpoint_path))
+    logger.info(
+        "✅ Resumed {} from checkpoint: {}".format(ppo_cls.__name__, checkpoint_path)
+    )
     return model
 
 
@@ -461,30 +521,48 @@ def transfer_pretrained_weights(model, args, logger):
             f"Pretrained model not found: {args.pretrained_model_path}"
         )
 
-    checkpoint = torch.load(args.pretrained_model_path, weights_only=False)
+    checkpoint = torch.load(
+        args.pretrained_model_path,
+        map_location=model.device,
+        weights_only=False,
+    )
     pretrained_dict = checkpoint["model_state_dict"]
-    
-    # In PPO, the policy holds the features extractor directly.
-    policy_dict = model.policy.state_dict()
-    update_dict = copy.deepcopy(policy_dict)
-    updated_keys = []
+
+    # Collect unique feature extractor module instances so shared extractors
+    # (features_extractor / pi_features_extractor / vf_features_extractor) are
+    # updated in place without policy-level state_dict alias overwrites.
+    extractors = []
+    seen_ids = set()
+    for attr in ("features_extractor", "pi_features_extractor", "vf_features_extractor"):
+        mod = getattr(model.policy, attr, None)
+        if mod is not None and id(mod) not in seen_ids:
+            extractors.append((attr, mod))
+            seen_ids.add(id(mod))
+
+    if not extractors:
+        raise RuntimeError("Policy does not expose a features_extractor module.")
+
+    total_updated = 0
     missing_keys = []
-
-    for key in sorted(pretrained_dict.keys()):
-        if key in ("fc3.bias", "fc3.weight"):
-            continue
-        key_in_policy = "features_extractor." + key
-        if key_in_policy in update_dict:
-            update_dict[key_in_policy] = pretrained_dict[key]
-            updated_keys.append(key_in_policy)
-        else:
-            missing_keys.append(key_in_policy)
-
-    model.policy.load_state_dict(update_dict)
+    for attr, extractor in extractors:
+        fe_dict = extractor.state_dict()
+        updated_keys = []
+        for key in sorted(pretrained_dict.keys()):
+            if key in ("fc3.bias", "fc3.weight"):
+                continue
+            if key in fe_dict:
+                fe_dict[key] = pretrained_dict[key].to(
+                    device=fe_dict[key].device, dtype=fe_dict[key].dtype
+                )
+                updated_keys.append(f"{attr}.{key}")
+            else:
+                missing_keys.append(f"{attr}.{key}")
+        extractor.load_state_dict(fe_dict, strict=True)
+        total_updated += len(updated_keys)
 
     logger.info(
-        "Pretrained weights loaded. Updated: {}, Missing: {}".format(
-            len(updated_keys), len(missing_keys)
+        "Pretrained weights loaded into {} extractor(s). Updated: {}, Missing: {}".format(
+            len(extractors), total_updated, len(missing_keys)
         )
     )
     if missing_keys:
@@ -499,13 +577,15 @@ def transfer_pretrained_weights(model, args, logger):
 # FREEZE FEATURE EXTRACTOR
 # ============================================================================
 def freeze_feature_extractor(model, logger):
-    for layer in [
-        model.policy.features_extractor.sa1,
-        model.policy.features_extractor.sa2,
-        model.policy.features_extractor.sa3,
-    ]:
-        for param in layer.parameters():
-            param.requires_grad = False
+    seen_ids = set()
+    for attr in ("features_extractor", "pi_features_extractor", "vf_features_extractor"):
+        fe = getattr(model.policy, attr, None)
+        if fe is None or id(fe) in seen_ids:
+            continue
+        seen_ids.add(id(fe))
+        for layer in [fe.sa1, fe.sa2, fe.sa3]:
+            for param in layer.parameters():
+                param.requires_grad = False
     logger.info("Feature extractor frozen (sa1, sa2, sa3)")
 
 
@@ -669,27 +749,37 @@ if __name__ == "__main__":
     log_gpu_memory(logger, tag="[after envs]")
 
     # ── Policy ────────────────────────────────────────────────────────────────
-    policy_kwargs = dict(
-        features_extractor_class=models.pointnet2_cls_ssg.PointNetFeatureExtractionContinuous,
-        features_extractor_kwargs=dict(features_dim=128),
-        net_arch=dict(pi=[256, 128], vf=[256, 128]),
-        optimizer_class=optim.adamw.AdamW,
-        optimizer_kwargs=dict(weight_decay=1e-4),
-        log_std_init=-0.5,
-    )
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    policy_kwargs = build_policy_kwargs(args)
+    ppo_cls = get_ppo_class(args.ppo_use_lstm)
+    policy_name = "MultiInputLstmPolicy" if args.ppo_use_lstm else "MultiInputPolicy"
 
     # ── Model ─────────────────────────────────────────────────────────────────
     model = None
+    resumed = False
     if args.resume == 1:
         logger.info("Resuming from: {}".format(args.checkpoint_path))
-        model = load_checkpoint(args.checkpoint_path, train_env, policy_kwargs, logger)
+        model = load_checkpoint(
+            args.checkpoint_path,
+            train_env,
+            policy_kwargs,
+            logger,
+            use_lstm=args.ppo_use_lstm,
+            device=device,
+        )
         if model is None:
             logger.warning("No checkpoint — starting fresh")
+        else:
+            resumed = True
 
     if model is None:
-        logger.info("Creating new PPO model...")
-        model = stable_baselines3.PPO(
-            policy="MultiInputPolicy",
+        logger.info(
+            "Creating new {} model (policy={})...".format(
+                ppo_cls.__name__, policy_name
+            )
+        )
+        model = ppo_cls(
+            policy=policy_name,
             env=train_env,
             policy_kwargs=policy_kwargs,
             learning_rate=linear_schedule(args.ppo_learning_rate),
@@ -703,9 +793,19 @@ if __name__ == "__main__":
             vf_coef=args.ppo_vf_coef,
             max_grad_norm=args.ppo_max_grad_norm,
             verbose=1,
-            device="cuda:0",
+            device=device,
         )
-        logger.info("PPO model created ✅")
+        logger.info("{} model created ✅".format(ppo_cls.__name__))
+
+    total_params = sum(p.numel() for p in model.policy.parameters())
+    trainable_params = sum(
+        p.numel() for p in model.policy.parameters() if p.requires_grad
+    )
+    logger.info(
+        "Policy: {} | Total params: {:,} | Trainable params: {:,}".format(
+            type(model.policy).__name__, total_params, trainable_params
+        )
+    )
 
     sb3_log_dir = os.path.join(os.path.dirname(args.checkpoint_path) or ".", "sb3_logs")
     os.makedirs(sb3_log_dir, exist_ok=True)
@@ -716,11 +816,13 @@ if __name__ == "__main__":
     log_gpu_memory(logger, tag="[after model]")
 
     # ── Pretrained ────────────────────────────────────────────────────────────
-    if args.is_transform == 1:
+    if args.is_transform == 1 and not resumed:
         logger.info("Transferring pretrained weights...")
         model = transfer_pretrained_weights(model, args, logger)
         if args.is_freeze_fe == 1:
             freeze_feature_extractor(model, logger)
+    elif args.is_transform == 1 and resumed:
+        logger.info("Resumed from checkpoint — skipping pretrained weight transfer")
 
     log_gpu_memory(logger, tag="[before training]")
 
@@ -799,12 +901,12 @@ if __name__ == "__main__":
         clear_gpu_memory(logger)
         log_gpu_memory(logger, tag="[after del model]")
 
-        model = stable_baselines3.PPO.load(
+        model = ppo_cls.load(
             path=args.final_model_path,
             env=train_env,
-            device="cuda:0"
+            device=device,
         )
-        logger.info("Model reloaded ✅")
+        logger.info("Model reloaded ({}) ✅".format(ppo_cls.__name__))
 
         with open(args.output_file, "a+", encoding="utf-8") as f:
             f.write("------ After Save ------\n")

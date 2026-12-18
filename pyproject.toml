@@ -17,6 +17,7 @@ dependencies = [
     "open3d",
     "shimmy",
     "stable-baselines3",
+    "sb3-contrib>=2.7.0",
     "tqdm",
     "torch",
     "torchinfo",

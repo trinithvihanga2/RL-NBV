@@ -18,6 +18,7 @@ class NextBestViewCustomCallback(BaseCallback):
         super(NextBestViewCustomCallback, self).__init__(verbose)
         self.output_file = output_file
         self.verify_env = verify_env
+        self.test_env = test_env
         self.step_size = (
             step_size
             if step_size is not None
@@ -105,17 +106,30 @@ class NextBestViewCustomCallback(BaseCallback):
                 coverages[0] = 0.0 # Will be updated in step
                 
             average_coverage[0] += coverages[0]
+            n_envs = getattr(eval_env, "num_envs", 1)
+            lstm_states = None
+            episode_starts = np.ones((n_envs,), dtype=bool)
             for step_id in range(self.step_size - 1):
-                action, _states = self.model.predict(obs, deterministic=True)
+                action, lstm_states = self.model.predict(
+                    obs,
+                    state=lstm_states,
+                    episode_start=episode_starts,
+                    deterministic=True,
+                )
                 obs, rewards, terminated, truncated, info = eval_env.step(action)
                 
                 # Check if it's a VecEnv info (list of dicts) or a single env info (dict)
                 if isinstance(info, list) or isinstance(info, tuple):
                     current_cov = info[0].get("current_coverage", 0.0)
-                    is_done = bool(terminated[0] if isinstance(terminated, (list, np.ndarray)) else terminated) or bool(truncated[0] if isinstance(truncated, (list, np.ndarray)) else truncated)
+                    term_arr = np.asarray(terminated, dtype=bool).reshape(-1)
+                    trunc_arr = np.asarray(truncated, dtype=bool).reshape(-1)
+                    done_arr = np.logical_or(term_arr, trunc_arr)
+                    is_done = bool(done_arr[0])
+                    episode_starts = done_arr
                 else:
                     current_cov = info.get("current_coverage", 0.0)
                     is_done = bool(terminated) or bool(truncated)
+                    episode_starts = np.full((n_envs,), is_done, dtype=bool)
                     
                 coverages[step_id + 1] = current_cov
                 average_coverage[step_id + 1] += coverages[step_id + 1]
