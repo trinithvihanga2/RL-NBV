@@ -126,9 +126,17 @@ class PointNetFeatureExtractionContinuous(BaseFeaturesExtractor):
     """
     SCALAR_DIM = 15  # camera_pos(3) + sun_direction(3) + fuel(1) + time(1) + steps(1) + visited_dirs(6)
 
-    def __init__(self, observation_space: gym.spaces.Dict, features_dim: int = 128):
+    def __init__(
+        self,
+        observation_space: gym.spaces.Dict,
+        features_dim: int = 128,
+        max_chunk_size: int = 128,
+    ):
         super().__init__(observation_space, features_dim)
-        
+        if max_chunk_size <= 0:
+            raise ValueError(f"max_chunk_size must be positive, got {max_chunk_size}")
+        self.max_chunk_size = int(max_chunk_size)
+
         # PointNet++ SA layers (identical to discrete version for pretrained transfer)
         in_channel = 3
         self.sa1 = PointNetSetAbstraction(
@@ -163,9 +171,55 @@ class PointNetFeatureExtractionContinuous(BaseFeaturesExtractor):
             nn.Linear(64, scalar_out_dim),
             nn.Tanh(),
         )
-    
+
+    def _forward_chunk(self, xyz: torch.Tensor, scalars: torch.Tensor) -> torch.Tensor:
+        """Run PointNet++ and scalar MLP on a contiguous micro-batch of valid rows."""
+        B = xyz.shape[0]
+        scalar_feat = self.scalar_mlp(scalars)             # (B, scalar_out_dim)
+
+        training_bns = []
+        if B == 1 and (self.training or self.bn1.training or self.bn2.training):
+            training_bns = [
+                m
+                for m in self.modules()
+                if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d)) and m.training
+            ]
+            for m in training_bns:
+                m.eval()
+
+        try:
+            norm = None
+            l1_xyz, l1_points = self.sa1(xyz, norm)
+            l2_xyz, l2_points = self.sa2(l1_xyz, l1_points)
+            l3_xyz, l3_points = self.sa3(l2_xyz, l2_points)
+            x = l3_points.view(B, 1024)
+            x = self.drop1(F.relu(self.bn1(self.fc1(x))))
+            x = self.drop2(F.relu(self.bn2(self.fc2(x))))
+            x = self.fc3(x)
+            x = torch.tanh(x)  # bound to [-1, 1] for scale consistency
+        finally:
+            for m in training_bns:
+                m.train()
+
+        return torch.cat([x, scalar_feat], dim=1)          # (B, features_dim)
+
+    def _forward_valid(self, xyz: torch.Tensor, scalars: torch.Tensor) -> torch.Tensor:
+        """Process valid rows in micro-batches capped at `self.max_chunk_size`."""
+        n_valid = xyz.shape[0]
+        if n_valid <= self.max_chunk_size:
+            return self._forward_chunk(xyz, scalars)
+
+        chunks = [
+            self._forward_chunk(
+                xyz[start : start + self.max_chunk_size],
+                scalars[start : start + self.max_chunk_size],
+            )
+            for start in range(0, n_valid, self.max_chunk_size)
+        ]
+        return torch.cat(chunks, dim=0)
+
     def forward(self, observations: gym.spaces.Dict):
-        # Process point cloud
+        # Process point cloud and orbital/pose/resource scalars
         xyz = observations["current_point_cloud"]          # (B, 3, N)
         cam = observations["camera_position"]              # (B, 3)
         sun = observations["sun_direction"]                # (B, 3)
@@ -177,20 +231,41 @@ class PointNetFeatureExtractionContinuous(BaseFeaturesExtractor):
         scalars = torch.cat(
             [cam, sun, fuel, time_, steps_, visited], dim=1
         )  # (B, 15)
-        scalar_feat = self.scalar_mlp(scalars)             # (B, 64)
 
-        B, _, _ = xyz.shape
-        norm = None
-        l1_xyz, l1_points = self.sa1(xyz, norm)
-        l2_xyz, l2_points = self.sa2(l1_xyz, l1_points)
-        l3_xyz, l3_points = self.sa3(l2_xyz, l2_points)
-        x = l3_points.view(B, 1024)
-        x = self.drop1(F.relu(self.bn1(self.fc1(x))))
-        x = self.drop2(F.relu(self.bn2(self.fc2(x))))
-        x = self.fc3(x)
-        x = torch.tanh(x)  # bound to [-1, 1] for scale consistency
-        
-        return torch.cat([x, scalar_feat], dim=1)          # (B, 128)
+        B = xyz.shape[0]
+        if B == 0:
+            return torch.zeros(
+                (0, self._features_dim), dtype=xyz.dtype, device=xyz.device
+            )
+
+        # Detect exact zero-padded rows emitted by RecurrentDictRolloutBuffer's
+        # pad_sequence(..., padding_value=0.0). Every real observation has
+        # ||camera_position|| == 1.12 and ||sun_direction|| == 1.0, so checking
+        # max-abs > 0 across the observation tensors never flags real rows.
+        with torch.no_grad():
+            valid_mask = (scalars.abs().amax(dim=1) > 0) | (xyz.abs().amax(dim=(1, 2)) > 0)
+            all_valid = bool(valid_mask.all().item())
+
+        # Fast path: no zero-padded rows -> skip nonzero/index_select/index_copy overhead
+        if all_valid:
+            return self._forward_valid(xyz, scalars)
+
+        # Unpadded path: extract only valid rows to avoid OOM and BatchNorm pollution
+        valid_idx = valid_mask.nonzero(as_tuple=False).squeeze(-1)
+        n_valid = int(valid_idx.numel())
+        if n_valid == 0:
+            return torch.zeros(
+                (B, self._features_dim), dtype=xyz.dtype, device=xyz.device
+            )
+
+        valid_feats = self._forward_valid(
+            xyz.index_select(0, valid_idx),
+            scalars.index_select(0, valid_idx),
+        )
+        out = torch.zeros(
+            (B, self._features_dim), dtype=valid_feats.dtype, device=valid_feats.device
+        )
+        return out.index_copy(0, valid_idx, valid_feats)
 
 
 class get_loss(nn.Module):
